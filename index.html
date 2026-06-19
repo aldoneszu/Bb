@@ -360,6 +360,50 @@ const QUESTIONS = [
 {id:100,type:"tf",section:"tax",q:"Taenia solium is known as the beef tapeworm.",ans:false}
 ];
 
+/* ===================== FIREBASE CONFIG ===================== */
+const FIREBASE_DB_URL = "https://adminscriptstarko-default-rtdb.firebaseio.com";
+
+async function fbGet(path){
+  try{
+    const res = await fetch(`${FIREBASE_DB_URL}/${path}.json`);
+    if(!res.ok) return null;
+    return await res.json();
+  }catch(e){ return null; }
+}
+
+async function fbSet(path, data){
+  try{
+    await fetch(`${FIREBASE_DB_URL}/${path}.json`, {
+      method:"PUT",
+      headers:{"Content-Type":"application/json"},
+      body: JSON.stringify(data)
+    });
+    return true;
+  }catch(e){ return false; }
+}
+
+async function fbPatch(path, data){
+  try{
+    await fetch(`${FIREBASE_DB_URL}/${path}.json`, {
+      method:"PATCH",
+      headers:{"Content-Type":"application/json"},
+      body: JSON.stringify(data)
+    });
+    return true;
+  }catch(e){ return false; }
+}
+
+async function fbPush(path, data){
+  try{
+    const res = await fetch(`${FIREBASE_DB_URL}/${path}.json`, {
+      method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body: JSON.stringify(data)
+    });
+    return res.ok;
+  }catch(e){ return false; }
+}
+
 /* ===================== STATE ===================== */
 let roomCode = "";
 let myName = "";
@@ -367,35 +411,15 @@ let myMemorized = new Set();
 let myCorrect = 0;
 let myAnswers = {};
 let lastChatCount = 0;
+let lastChatKeys = [];
 let chatTabActive = false;
 let pollTimer = null;
 let heartbeatTimer = null;
+let chatListener = null;
 
-const USERS_KEY = () => `sf2026:room:${roomCode}:users`;
-const CHAT_KEY = () => `sf2026:room:${roomCode}:chat`;
-
-/* ===================== STORAGE HELPERS ===================== */
-async function safeGet(key, shared){
-  try{
-    const r = await window.storage.get(key, shared);
-    return r ? r.value : null;
-  }catch(e){ return null; }
-}
-async function safeSet(key, value, shared){
-  try{ await window.storage.set(key, value, shared); return true; }
-  catch(e){ return false; }
-}
-
-async function getUsers(){
-  const raw = await safeGet(USERS_KEY(), true);
-  if(!raw) return {};
-  try{ return JSON.parse(raw); }catch(e){ return {}; }
-}
-async function getChat(){
-  const raw = await safeGet(CHAT_KEY(), true);
-  if(!raw) return [];
-  try{ return JSON.parse(raw); }catch(e){ return []; }
-}
+const ROOM_PATH = () => `sf2026/rooms/${roomCode}`;
+const USERS_PATH = () => `${ROOM_PATH()}/users`;
+const CHAT_PATH = () => `${ROOM_PATH()}/chat`;
 
 /* ===================== JOIN FLOW ===================== */
 document.getElementById("randomCodeBtn").addEventListener("click", () => {
@@ -414,17 +438,30 @@ async function joinRoom(){
     return;
   }
   err.style.display = "none";
+
+  const joinBtn = document.getElementById("joinBtn");
+  joinBtn.disabled = true;
+  joinBtn.textContent = "جاري الدخول...";
+
   myName = name;
   roomCode = code;
 
-  const users = await getUsers();
-  if(!users[myName]){
-    users[myName] = {lastSeen: Date.now(), correct:0, memorized:[], currentQ:null};
-  } else {
-    users[myName].lastSeen = Date.now();
-    myMemorized = new Set(users[myName].memorized || []);
+  // Load existing user data (restore progress)
+  const existingUser = await fbGet(`${USERS_PATH()}/${sanitizeKey(myName)}`);
+  if(existingUser && existingUser.memorized){
+    myMemorized = new Set(existingUser.memorized);
+    myAnswers = existingUser.answers || {};
   }
-  await safeSet(USERS_KEY(), JSON.stringify(users), true);
+
+  // Set user online
+  await fbPatch(`${USERS_PATH()}/${sanitizeKey(myName)}`, {
+    displayName: myName,
+    lastSeen: Date.now(),
+    correct: myCorrect,
+    memorized: Array.from(myMemorized),
+    answers: myAnswers,
+    currentQ: null
+  });
 
   document.getElementById("joinScreen").style.display = "none";
   document.getElementById("app").style.display = "block";
@@ -433,16 +470,60 @@ async function joinRoom(){
   document.getElementById("nameMe").textContent = myName;
 
   buildSections();
+  restoreAnswersUI();
   recalcMyStatus();
-  await syncSelf();
+
+  // Start real-time polling
   await pollRoom();
-  pollTimer = setInterval(pollRoom, 4000);
-  heartbeatTimer = setInterval(() => syncSelf(), 12000);
+  pollTimer = setInterval(pollRoom, 3000);
+  heartbeatTimer = setInterval(() => syncSelf(), 10000);
+
+  joinBtn.disabled = false;
+  joinBtn.textContent = "دخول الغرفة";
 }
 
-document.getElementById("leaveBtn").addEventListener("click", () => {
+function sanitizeKey(name){
+  return name.replace(/[.#$\[\]\/]/g, "_");
+}
+
+function restoreAnswersUI(){
+  Object.keys(myAnswers).forEach(qidStr => {
+    const qid = Number(qidStr);
+    const q = QUESTIONS.find(x => x.id === qid);
+    if(!q) return;
+    const card = document.getElementById("q-" + qid);
+    if(!card) return;
+    const opts = card.querySelector(".opts");
+    const chosenIdx = myAnswers[qidStr];
+    const correctIdx = q.type === "tf" ? (q.ans ? 0 : 1) : q.ans;
+    const buttons = opts.querySelectorAll(".opt-btn");
+    buttons.forEach(b => { b.disabled = true; b.classList.remove("correct","incorrect"); });
+    buttons[correctIdx].classList.add("correct");
+    if(chosenIdx !== correctIdx) buttons[chosenIdx].classList.add("incorrect");
+    const fb = document.getElementById("fb-" + qid);
+    if(chosenIdx === correctIdx){
+      fb.textContent = "✓ صحيح"; fb.className = "feedback ok";
+    } else {
+      const correctText = q.type === "tf" ? (q.ans ? "True" : "False") : q.opts[correctIdx];
+      fb.textContent = "✗ غلط — الإجابة الصحيحة: " + correctText; fb.className = "feedback bad";
+    }
+    const starBtn = document.querySelector(`.star-btn[data-qid="${qid}"]`);
+    if(myMemorized.has(qid) && starBtn) starBtn.classList.add("on");
+  });
+  myMemorized.forEach(qid => {
+    const starBtn = document.querySelector(`.star-btn[data-qid="${qid}"]`);
+    if(starBtn) starBtn.classList.add("on");
+  });
+}
+
+document.getElementById("leaveBtn").addEventListener("click", async () => {
   if(pollTimer) clearInterval(pollTimer);
   if(heartbeatTimer) clearInterval(heartbeatTimer);
+  if(roomCode && myName){
+    await fbPatch(`${USERS_PATH()}/${sanitizeKey(myName)}`, { lastSeen: 0 });
+  }
+  roomCode = ""; myName = ""; myMemorized = new Set(); myCorrect = 0; myAnswers = {};
+  lastChatCount = 0; lastChatKeys = [];
   document.getElementById("app").style.display = "none";
   document.getElementById("chatInputBar").style.display = "none";
   document.getElementById("joinScreen").style.display = "flex";
@@ -614,33 +695,37 @@ function setRing(elId, frac){
 
 /* ===================== SYNC ===================== */
 async function syncSelf(){
-  if(!roomCode) return;
-  const users = await getUsers();
-  users[myName] = {
+  if(!roomCode || !myName) return;
+  await fbPatch(`${USERS_PATH()}/${sanitizeKey(myName)}`, {
+    displayName: myName,
     lastSeen: Date.now(),
     correct: myCorrect,
     memorized: Array.from(myMemorized),
+    answers: myAnswers,
     currentQ: currentQ
-  };
-  await safeSet(USERS_KEY(), JSON.stringify(users), true);
+  });
 }
 
 async function pollRoom(){
   if(!roomCode) return;
-  const users = await getUsers();
-  renderPartner(users);
 
-  const chat = await getChat();
-  renderChat(chat);
+  // Poll users
+  const usersData = await fbGet(USERS_PATH());
+  renderPartner(usersData || {});
+
+  // Poll chat
+  const chatData = await fbGet(CHAT_PATH());
+  renderChat(chatData);
 }
 
-function renderPartner(users){
-  const otherName = Object.keys(users).find(n => n !== myName);
+function renderPartner(usersData){
+  const mySafeKey = sanitizeKey(myName);
+  const otherKey = Object.keys(usersData).find(k => k !== mySafeKey);
   const dotThem = document.getElementById("dotThem");
   const nameThem = document.getElementById("nameThem");
   const statusThem = document.getElementById("statusThem");
 
-  if(!otherName){
+  if(!otherKey){
     nameThem.textContent = "في انتظار صاحبك...";
     statusThem.textContent = "—";
     dotThem.classList.remove("online");
@@ -649,16 +734,15 @@ function renderPartner(users){
     return;
   }
 
-  const data = users[otherName];
+  const data = usersData[otherKey];
   const online = (Date.now() - (data.lastSeen||0)) < 20000;
-  nameThem.textContent = otherName;
+  nameThem.textContent = data.displayName || otherKey;
   dotThem.classList.toggle("online", online);
   const memCount = (data.memorized||[]).length;
   statusThem.textContent = online
     ? (data.currentQ ? `بيحل سؤال No. ${String(data.currentQ).padStart(3,"0")}` : `${memCount}/100 محفوظة`)
-    : `آخر ظهور: ${data.memorized ? memCount+"/100" : "—"}`;
+    : `آخر ظهور: ${memCount > 0 ? memCount+"/100 محفوظة" : "—"}`;
   setRing("ringThem", memCount/100);
-
   clearPartnerFlags(new Set(data.memorized||[]));
 }
 
@@ -676,12 +760,9 @@ function clearPartnerFlags(partnerSet){
 }
 
 /* ===================== TABS ===================== */
-document.getElementById("tabQuestionsBtn").addEventListener("click", () => {
-  setTab("questions");
-});
-document.getElementById("tabChatBtn").addEventListener("click", () => {
-  setTab("chat");
-});
+document.getElementById("tabQuestionsBtn").addEventListener("click", () => setTab("questions"));
+document.getElementById("tabChatBtn").addEventListener("click", () => setTab("chat"));
+
 function setTab(name){
   const isQ = name === "questions";
   document.getElementById("tabQuestionsBtn").classList.toggle("active", isQ);
@@ -691,10 +772,15 @@ function setTab(name){
   chatTabActive = !isQ;
   if(!isQ){
     document.getElementById("chatBadge").style.display = "none";
+    lastChatCount = currentChatCount;
+    const list = document.getElementById("chatList");
+    setTimeout(() => { list.scrollTop = list.scrollHeight; }, 50);
   }
 }
 
 /* ===================== CHAT ===================== */
+let currentChatCount = 0;
+
 document.getElementById("sendBtn").addEventListener("click", sendChat);
 document.getElementById("chatInput").addEventListener("keydown", (e) => {
   if(e.key === "Enter") sendChat();
@@ -705,19 +791,36 @@ async function sendChat(){
   const text = input.value.trim();
   if(!text || !roomCode) return;
   input.value = "";
-  const chat = await getChat();
-  chat.push({from: myName, text, ts: Date.now()});
-  while(chat.length > 60) chat.shift();
-  await safeSet(CHAT_KEY(), JSON.stringify(chat), true);
-  renderChat(chat);
+  input.focus();
+
+  const msg = { from: myName, text, ts: Date.now() };
+  await fbPush(CHAT_PATH(), msg);
+
+  // Immediately poll to show message
+  await pollRoom();
 }
 
-function renderChat(chat){
+function renderChat(chatObj){
   const list = document.getElementById("chatList");
-  if(chat.length === 0){
+
+  // Firebase returns object with push keys, convert to sorted array
+  let msgs = [];
+  if(chatObj && typeof chatObj === "object" && !Array.isArray(chatObj)){
+    msgs = Object.values(chatObj).sort((a,b) => (a.ts||0) - (b.ts||0));
+  } else if(Array.isArray(chatObj)){
+    msgs = chatObj;
+  }
+
+  // Keep only last 80 messages
+  if(msgs.length > 80) msgs = msgs.slice(msgs.length - 80);
+
+  currentChatCount = msgs.length;
+
+  if(msgs.length === 0){
     list.innerHTML = '<div class="chat-empty">لسه مفيش رسايل... قول "إزيك" لصاحبك 👋</div>';
   } else {
-    list.innerHTML = chat.map(m => {
+    const wasAtBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 60;
+    list.innerHTML = msgs.map(m => {
       const mine = m.from === myName;
       const time = new Date(m.ts).toLocaleTimeString("ar-EG", {hour:"2-digit", minute:"2-digit"});
       return `<div class="msg ${mine ? "me" : "them"}">
@@ -726,18 +829,22 @@ function renderChat(chat){
         <span class="ts">${time}</span>
       </div>`;
     }).join("");
+
+    if(chatTabActive || wasAtBottom){
+      list.scrollTop = list.scrollHeight;
+    }
   }
-  if(chat.length > lastChatCount && !chatTabActive){
-    const diff = chat.length - lastChatCount;
+
+  // New message badge
+  if(msgs.length > lastChatCount && !chatTabActive){
+    const diff = msgs.length - lastChatCount;
     const badge = document.getElementById("chatBadge");
     badge.style.display = "inline-flex";
     badge.textContent = diff > 9 ? "9+" : diff;
   }
+
   if(chatTabActive){
-    lastChatCount = chat.length;
-    list.scrollTop = list.scrollHeight;
-  } else {
-    lastChatCount = Math.max(lastChatCount, chat.length - (chat.length - lastChatCount));
+    lastChatCount = msgs.length;
   }
 }
 
